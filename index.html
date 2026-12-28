@@ -2,6 +2,8 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-2OfPT3xZL4qnMSgKu02yqQFUgMfyj2EPK+cI/k1HdLk=' 'sha256-xvhJTBuzojcG+pJNIgLdqXRsrMVsa0/bgzW5ay4JM8M=' 'sha256-fy0N3hHQhpZZNvL4C6dLoYn/FO6HteRzHatVkIDDuak=' 'sha256-pehqUDZ3ar4P0czNNLiWQ+c4Ayuk0ase5h/Nw3q//SQ=' 'sha256-+rhF5cH4TfP512fwsyPONbX0ycoeuDYNCPW00nid7fc='; style-src 'unsafe-inline'; img-src data: 'self'; connect-src wss://broker.emqx.io:8084; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ajedrez deportivo y cristiano</title>
 <style>
@@ -58,9 +60,9 @@ dialog { border:0; border-radius:14px; padding:22px; max-width:min(440px, calc(1
 #sala, #crear { border-radius:12px; padding:14px; border:1px solid var(--linea); background:var(--panel); }
 #sala p { margin:4px 0 10px; }
 #sala a { color:inherit; }
-#crear, #sala #whatsapp, #copiar { cursor:pointer; font-weight:600; }
-#crear, #sala #whatsapp { display:block; background:var(--tinta); color:var(--panel); text-align:center; text-decoration:none; }
-#sala #whatsapp, #copiar { border-radius:8px; padding:10px; margin-bottom:8px; width:100%; }
+#crear, #copiar { cursor:pointer; font-weight:600; }
+#crear { display:block; background:var(--tinta); color:var(--panel); text-align:center; text-decoration:none; }
+#copiar { border-radius:8px; padding:10px; margin-bottom:8px; width:100%; }
 #copiar { background:transparent; border:1px solid var(--linea); }
 #salir { font-size:.9rem; }
 @media(max-width:860px) {
@@ -80,6 +82,9 @@ dialog { border:0; border-radius:14px; padding:22px; max-width:min(440px, calc(1
 .cas .retrato { transform:scale(.92); }
 .cas .retrato.peon { transform:translateY(8%) scale(.73); }
 .cas .retrato.torre { transform:translateY(4%) scale(.84); }
+
+#enlace { display:block; width:100%; min-width:0; padding:10px; margin:6px 0; font-size:16px; border:1px solid var(--linea); border-radius:8px; }
+#sala { min-width:0; } #aviso { font-weight:600; }
 </style>
 </head>
 <body>
@@ -108,14 +113,14 @@ dialog { border:0; border-radius:14px; padding:22px; max-width:min(440px, calc(1
     <div class="equipo" id="abajo"></div>
   </section>
   <aside>
-    <button id="crear">Jugar en línea con un amigo</button>
+    <button id="crear">Compartir</button>
     <section id="sala" hidden>
       <h2 id="conexion" role="status">Conectando…</h2>
       <p id="equipo"></p>
-      <div id="invitar">
-        <a id="whatsapp" target="_blank" rel="noopener noreferrer">Invitar por WhatsApp</a>
-        <button id="copiar">Copiar enlace</button>
-      </div>
+      <button id="copiar" hidden>Compartir</button>
+      <input id="enlace" aria-label="Enlace para tu amigo" readonly hidden>
+      <p>Solo comparte la URL con tu amigo. Quien tenga el enlace puede entrar.</p>
+      <p id="aviso" role="status"></p>
       <a id="salir" href="./index.html">Salir de la sala</a>
     </section>
     <p id="estado" role="status"></p>
@@ -488,13 +493,42 @@ const Piezas = (() => {
 })();
 </script>
 <script>
+// El identificador público no contiene el secreto de la sala.
+const utf8 = new TextEncoder();
+const hex = bytes => Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, '0')).join('');
+const azar = () => hex(crypto.getRandomValues(new Uint8Array(16)));
+const identificar = async secreto => hex(await crypto.subtle.digest('SHA-256', utf8.encode('sala-v2/' + secreto))).slice(0, 32);
+
+async function llavesSala(secreto, id, lado) {
+  if (!/^[a-f0-9]{32}$/.test(secreto) || await identificar(secreto) !== id) throw Error('Código incorrecto');
+  const base = await crypto.subtle.importKey('raw', utf8.encode(secreto), 'HKDF', false, ['deriveKey']);
+  const derivar = uso => crypto.subtle.deriveKey({
+    name:'HKDF', hash:'SHA-256', salt:utf8.encode(id), info:utf8.encode('ajedrez/v2/' + uso)
+  }, base, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+  return {
+    enviar: await derivar('red/' + lado),
+    recibir: await derivar('red/' + (lado === 'w' ? 'b' : 'w')),
+    local: await derivar('historia/' + lado)
+  };
+}
+async function sellar(llave, objeto) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const datos = await crypto.subtle.encrypt({name:'AES-GCM', iv}, llave, utf8.encode(JSON.stringify(objeto)));
+  return new Uint8Array([...iv, ...new Uint8Array(datos)]);
+}
+async function abrir(llave, datos) {
+  const plano = await crypto.subtle.decrypt({name:'AES-GCM', iv:datos.slice(0,12)}, llave, datos.slice(12));
+  return JSON.parse(new TextDecoder().decode(plano));
+}
+</script>
+<script>
 // MQTT 3.1.1 sobre WebSocket. Sesión limpia, sin mensajes retenidos.
-async function conectarSala(clave, lado, leer, recibir, estado) {
+async function conectarSala(id, llaves, lado, leer, recibir, estado) {
   const utf = new TextEncoder();
   const texto = s => [s.length >> 8, s.length & 255, ...utf.encode(s)];
-  const llave = await crypto.subtle.importKey('raw', utf.encode(clave), 'AES-GCM', false, ['encrypt', 'decrypt']);
-  const id = new Uint8Array(await crypto.subtle.digest('SHA-256', utf.encode(clave)));
-  const tema = texto('ajedrez/v1/' + Array.from(id, n => n.toString(16).padStart(2, '0')).join(''));
+  const tema = texto('ajedrez/v2/' + id);
+  const sesion = azar(), vistos = new Map();
+  let contador = 0;
   let ws, listo = false, ultima = 0, inicio = 0, reintento;
   function enviar(tipo, datos) {
     if (ws.readyState !== 1) return;
@@ -508,10 +542,8 @@ async function conectarSala(clave, lado, leer, recibir, estado) {
   }
   async function publicar(hola = false) {
     if (!listo) return;
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const cuerpo = utf.encode(JSON.stringify({ lado, hola, movimientos: leer() }));
-    const cifrado = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, llave, cuerpo);
-    enviar(48, [...tema, ...iv, ...new Uint8Array(cifrado)]);
+    const datos = await sellar(llaves.enviar, { lado, hola, sesion, orden: ++contador, fecha:Date.now(), movimientos: leer() });
+    enviar(48, [...tema, ...datos]);
   }
   async function mensaje(e) {
     const datos = new Uint8Array(e.data);
@@ -528,13 +560,16 @@ async function conectarSala(clave, lado, leer, recibir, estado) {
     if (datos[0] !== 48 || datos.length > 100000) return;
     let i = 1;
     while (datos[i++] & 128) if (i > 4) return;
+    if (!tema.every((byte, j) => datos[i+j] === byte)) return;
     i += tema.length;
     let msg;
     try {
-      const plano = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: datos.slice(i, i + 12) }, llave, datos.slice(i + 12));
-      msg = JSON.parse(new TextDecoder().decode(plano));
+      msg = await abrir(llaves.recibir, datos.slice(i));
     } catch { return; }
     if (msg.lado !== (lado === 'w' ? 'b' : 'w') || !Array.isArray(msg.movimientos)) return;
+    if (!Number.isSafeInteger(msg.orden) || !Number.isSafeInteger(msg.fecha) ||
+        Math.abs(Date.now() - msg.fecha) > 300000 || msg.orden <= (vistos.get(msg.sesion) || 0)) return;
+    vistos.set(msg.sesion, msg.orden);
     ultima = Date.now();
     recibir(msg.movimientos);
     actualizar();
@@ -547,7 +582,7 @@ async function conectarSala(clave, lado, leer, recibir, estado) {
     inicio = Date.now();
     ws = new WebSocket('wss://broker.emqx.io:8084/mqtt', 'mqtt');
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => enviar(16, [...texto('MQTT'), 4, 2, 0, 35, ...texto('aj' + crypto.randomUUID().slice(0, 20))]);
+    ws.onopen = () => enviar(16, [...texto('MQTT'), 4, 2, 0, 35, ...texto('aj' + azar().slice(0, 20))]);
     ws.onmessage = mensaje;
     ws.onclose = () => {
       listo = false;
@@ -579,8 +614,8 @@ const FIN = {
 };
 let historia, jugadas, sel, final, pensando, partida = 0, girado = false, vista = 'Q', vistaColor = 'w';
 
-const sala = /^#sala=([0-9a-f]{32})-([wb])$/.exec(location.hash);
-const miLado = sala?.[2];
+let sala = /^#partida=([0-9a-f]{32})-([wb])$/.exec(location.hash);
+let miLado = sala?.[2], llaves, idSala, revision = 0;
 let publicar = () => {};
 const codigo = m => [m.de, m.a, m.pr || ''].join('.');
 const lista = () => jugadas.map(j => codigo(j.m));
@@ -631,7 +666,7 @@ function turnoMaquina() {
 function tocar(i) {
   const s = actual(), p = s.b[i];
   if (p) { vista = tipo(i); vistaColor = Motor.color(p); }
-  if (final || pensando || (sala && s.turno !== miLado)) return pintar();
+  if (final || pensando || (sala && (!llaves || s.turno !== miLado))) return pintar();
   const ms = sel < 0 ? [] : Motor.legales(s).filter(m => m.de === sel && m.a === i);
   if (ms.length > 1) return coronar(ms);
   if (ms.length) return jugar(ms[0]);
@@ -697,8 +732,12 @@ $('girar').onclick = () => { girado = !girado; pintar(); };
 $('modo').onchange = () => { $('lado').disabled = !nivel(); partida++; pensando = false; pintar(); turnoMaquina(); };
 $('lado').onchange = nueva;
 
-function guardar() {
-  try { localStorage.setItem(location.hash, JSON.stringify(lista())); } catch {}
+async function guardar() {
+  const version = ++revision;
+  try {
+    const datos = await sellar(llaves.local, lista());
+    if (version === revision) localStorage.setItem('aj2/' + idSala + miLado, JSON.stringify(Array.from(datos)));
+  } catch { $('aviso').textContent = 'No se pudo guardar la partida cifrada en este dispositivo.'; }
 }
 
 // Solo se aceptan extensiones legales de la partida que ya está en pantalla.
@@ -732,31 +771,63 @@ $('diseno').onchange = () => {
   try { localStorage.setItem('diseno', $('diseno').value); } catch {}
   pintar();
 };
-$('crear').onclick = () => {
-  if (location.protocol === 'file:') return alert('Para invitar a un amigo abre el juego publicado en internet.');
-  if (jugadas.length && !confirm('¿Dejar la partida actual y crear una sala?')) return;
-  location.hash = 'sala=' + crypto.randomUUID().replaceAll('-', '') + '-w';
-};
-window.addEventListener('hashchange', () => location.reload());
-if (sala) {
+const urlJuego = 'https://riqjcm.github.io/ajedrez-online/';
+async function compartir(secreto) {
+  const enlace = urlJuego + '#partida=' + secreto + '-b';
+  try {
+    if (window.webkit?.messageHandlers?.copiar) await window.webkit.messageHandlers.copiar.postMessage(enlace);
+    else await navigator.clipboard.writeText(enlace);
+    $('enlace').hidden = true;
+    $('aviso').textContent = 'Enlace copiado. Pégalo en el chat de tu amigo.';
+  } catch {
+    $('enlace').hidden = false;
+    $('enlace').value = enlace;
+    $('enlace').select();
+    $('aviso').textContent = 'Copia el enlace seleccionado.';
+  }
+}
+async function prepararSala() {
+  miLado = sala[2];
   $('modo').value = '0';
   $('lado').value = miLado;
   $('crear').hidden = $('nueva').hidden = $('deshacer').hidden = document.querySelector('.opciones').hidden = true;
   $('sala').hidden = false;
-  $('equipo').textContent = 'Juegas con ' + (miLado === 'w' ? 'blancas' : 'negras') + '. Mantén abierta esta página.';
-  $('invitar').hidden = miLado !== 'w';
-  const enlace = location.href.split('#')[0] + '#sala=' + sala[1] + '-b';
-  $('whatsapp').href = 'https://wa.me/?text=' + encodeURIComponent('¿Jugamos ajedrez? Entra con las negras aquí ' + enlace);
-  $('copiar').onclick = async () => {
-    try { await navigator.clipboard.writeText(enlace); $('copiar').textContent = 'Enlace copiado'; }
-    catch { prompt('Copia la invitación', enlace); }
-  };
+  $('equipo').textContent = 'Juegas con ' + (miLado === 'w' ? 'blancas' : 'negras') + '.';
+  $('copiar').hidden = miLado !== 'w';
+  $('copiar').onclick = () => compartir(sala[1]);
+  nueva();
+  try {
+    idSala = await identificar(sala[1]);
+    llaves = await llavesSala(sala[1], idSala, miLado);
+  } catch {
+    $('conexion').textContent = 'Cifrado no disponible. Usa un navegador actualizado.';
+    return;
+  }
+  try {
+    const datos = localStorage.getItem('aj2/' + idSala + miLado);
+    if (datos) sincronizar(await abrir(llaves.local, Uint8Array.from(JSON.parse(datos))), true);
+  } catch { $('aviso').textContent = 'No se pudo recuperar el historial local.'; }
+  try {
+    publicar = await conectarSala(idSala, llaves, miLado, lista, sincronizar, t => $('conexion').textContent = t);
+  } catch { $('conexion').textContent = 'No se pudo conectar. Vuelve a entrar.'; }
 }
-nueva();
-if (sala) {
-  try { sincronizar(JSON.parse(localStorage.getItem(location.hash)), true); } catch {}
-  conectarSala(sala[1], miLado, lista, sincronizar, t => $('conexion').textContent = t)
-    .then(fn => publicar = fn).catch(() => $('conexion').textContent = 'No se pudo conectar. Recarga la página.');
+$('crear').onclick = () => {
+  if (!globalThis.crypto?.subtle) return alert('Este dispositivo no dispone de cifrado para salas.');
+  if (jugadas.length && !confirm('¿Dejar la partida actual y crear una sala?')) return;
+  const secreto = azar(), hash = '#partida=' + secreto + '-w';
+  sala = [hash, secreto, 'w'];
+  compartir(secreto);
+  try { history.replaceState(null, '', hash); } catch {}
+  prepararSala();
+};
+window.addEventListener('hashchange', () => location.reload());
+if (sala) prepararSala();
+else {
+  nueva();
+  if (location.hash.startsWith('#sala=')) {
+    history.replaceState(null, '', location.pathname);
+    $('estado').textContent = 'Invitación antigua. Pulsa Compartir para crear una nueva sala.';
+  }
 }
 </script>
 </body>
