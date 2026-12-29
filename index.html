@@ -81,7 +81,8 @@ dialog { border:0; border-radius:14px; padding:22px; max-width:min(440px, calc(1
 body.ampliado { --panel-ancho:60px; }
 .ampliado main { min-height:var(--alto); }
 .ampliado aside { padding:6px; }
-.ampliado aside > :not(.barra), .ampliado #estado { display:none; }
+.ampliado aside > :not(.barra) { display:none !important; }
+.ampliado #estado { display:none; }
 .ampliado .barra { justify-content:center; }
 .ampliado #estado.fin { display:block; position:fixed; bottom:0; left:0; right:60px; padding:6px; text-align:center; background:var(--panel); z-index:2; }
 @media (max-aspect-ratio: 11/10), (max-width:760px) and (min-height:550px) {
